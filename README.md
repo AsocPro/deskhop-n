@@ -11,8 +11,8 @@ A keyboard and mouse switch for N computers: one dedicated hub board holds the k
 ## At a glance
 
 - Hub: RP2350 (Pico 2 for development, Waveshare RP2350-USB-A planned as final) on its own power, with two USB host ports for the keyboard and mouse.
-- Outputs: Waveshare RP2350-Zero, one per computer, each on a dedicated isolated serial link.
-- One firmware image for every board; a strap pin picks hub or output. Only the hub is ever reflashed.
+- Outputs: one small USB microcontroller per computer (CH32V203 the leading candidate, RP2350-Zero as reference), each on a dedicated isolated serial link.
+- Two firmware targets from one repo (hub and output) sharing the protocol code. Outputs are flashed once; only the hub is ever reflashed.
 - The monitor layout is a compiled file (`config/desk.h`), not a runtime configurator.
 
 ## License

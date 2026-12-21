@@ -30,10 +30,11 @@ DeskHop-N shares one keyboard and mouse across several computers ("N devices"). 
 | Hub to output wiring | One dedicated, isolated serial link per output | Faults stay on one link; full duplex; no polling |
 | Hub chip | RP2350: Raspberry Pi Pico 2 for development, Waveshare RP2350-USB-A planned as the final hub | Two hardware UARTs plus three PIO blocks for links; the Pico 2 has an SWD header, the USB-A board has a second input port built in |
 | Hub USB input | Two ports, both active: the RP2350's built-in USB as host, plus PIO-USB on GP12/13 | One port per input device, so no USB hub; if a device misbehaves on one port, swap cables |
-| Output boards | Waveshare RP2350-Zero, one per computer | USB-C, small, castellated for a later PCB |
-| Firmware | One image for every board; a strap pin picks hub or output | One build, nothing to mix up |
+| Output boards | One small USB microcontroller per computer; chip still open, CH32V203 the leading candidate (see [Output chip options](#output-chip-options)) | An output is a passthrough; a cheaper chip saves about $2-3 per output on dev boards |
+| Firmware | Two build targets from one repo: `hub` and `output`, sharing the protocol code | Outputs carry no hub code; shared protocol code keeps the two in step |
+| Build toolchains | Containerised builds (Dagger), one per chip family | A second chip family costs no local setup |
 | Codebase | This repo, seeded with upstream DeskHop history, then restructured | Keeps attribution and the input-parsing fixes; allows a clean design |
-| Output boards vs CH9329 chips | RP2350-Zero boards | CH9329 is capped near 115200 baud (about 500 Hz mouse) and has fixed report formats |
+| Outputs vs CH9329 chips | Programmable microcontrollers | CH9329 is capped near 115200 baud (about 500 Hz mouse) and has fixed report formats |
 | High-speed USB (Teensy 4.x, STM32 HS) | Not used | Only matters for 4k/8k gaming mice; the Logitech Lift on Bolt reports every 7.5 ms (about 133 Hz) |
 
 ## The desk this is built for
@@ -52,9 +53,9 @@ Inputs: Logitech Lift mouse on a Logi Bolt receiver, plus a wired keyboard. Each
                         wall 5 V
                             |
  [Bolt rx] --native USB--+--+-------------------+
-                         | HUB (RP2350)         |--uart0--[iso]--[Output 1: RP2350-Zero]--USB-C--> PC A (Linux)
- [keyboard] --PIO-USB----+ two USB host ports   |--uart1--[iso]--[Output 2: RP2350-Zero]--USB-C--> PC B (macOS)
-                         | pointer + layout map |--PIO----[iso]--[Output 3: RP2350-Zero]--USB-C--> C  (iPhone)
+                         | HUB (RP2350)         |--uart0--[iso]--[Output 1: USB MCU   ]--USB-C--> PC A (Linux)
+ [keyboard] --PIO-USB----+ two USB host ports   |--uart1--[iso]--[Output 2: USB MCU   ]--USB-C--> PC B (macOS)
+                         | pointer + layout map |--PIO----[iso]--[Output 3: USB MCU   ]--USB-C--> C  (iPhone)
                          | hotkeys, macros      |--PIO----[iso]--( spare link 4 )
                          | only board reflashed |
                          +----------------------+
@@ -64,7 +65,7 @@ The hub owns the keyboard and mouse and decides where input goes. Each output bo
 
 ## Hardware and pin maps
 
-The hub is an RP2350 board on its own 5 V supply: a Pico 2 during development, and probably a Waveshare RP2350-USB-A once the firmware settles. Both use the same pin map and the same firmware. Each output is an RP2350-Zero powered by its computer. Every link crosses a 2-channel digital isolator, wired the same way as DeskHop v1.1. Pin choices are a first plan: check each against the board's official pinout before soldering.
+The hub is an RP2350 board on its own 5 V supply: a Pico 2 during development, and probably a Waveshare RP2350-USB-A once the firmware settles. Both use the same pin map and the same firmware. Each output is a small USB microcontroller board powered by its computer. Every link crosses a 2-channel digital isolator, wired the same way as DeskHop v1.1. Pin choices are a first plan: check each against the board's official pinout before soldering.
 
 ### Hub pin map (Pico 2 and RP2350-USB-A)
 
@@ -76,7 +77,6 @@ The hub is an RP2350 board on its own 5 V supply: a Pico 2 during development, a
 | Link 4 TX / RX (spare) | GP8 / GP9 | 11 / 12 | header | PIO UART on PIO2 |
 | PIO-USB input port D+ / D- | GP12 / GP13 | 16 / 17 | built-in USB-A socket | 27 ohm series resistor on each (on the Pico 2, wire a USB-A socket) |
 | Status screen SDA / SCL | GP26 / GP27 | 31 / 32 | header | I2C1, SSD1306 or SH1106 OLED (later phase) |
-| Role strap | GP28 | 34 | header | Tied to GND = hub |
 | Status LED | GP25 / GP16 | on board | on board | Pico 2 plain LED on GP25; RP2350-USB-A WS2812 on GP16 |
 | 5 V in | VBUS / VSYS | 40 (VBUS) | header VSYS pin | From the wall supply; also powers both USB input ports |
 | Native USB input port | micro-USB / USB-C | on board | on board | OTG adapter to a USB-A socket |
@@ -101,16 +101,38 @@ From Waveshare's [schematic](https://files.waveshare.com/wiki/RP2350-USB-A/RP235
 - Remove resistor R13 (a 1.5 k pull-up on the USB-A D+ line) before use. Waveshare's FAQ requires this for USB-A host mode with low-speed keyboards or hot-plugging, and many wired keyboards are low-speed.
 - 2 MB flash, WS2812 on GP16, BOOT and RESET buttons, 33 x 17.5 mm.
 
-### Output: Waveshare RP2350-Zero
+### Output boards
+
+An output needs only a full-speed USB device port, one UART that runs at 3 Mbaud with DMA, and a status LED. Any chip in [Output chip options](#output-chip-options) does this. Each output build has a small board file giving its UART, LED and USB pins.
+
+Known-good reference: Waveshare RP2350-Zero.
 
 | Function | GPIO | Notes |
 | --- | --- | --- |
 | Link TX / RX | GP0 / GP1 | Hardware uart0 |
-| Role strap | GP28 | Left unconnected; internal pull-up reads high = output |
 | RGB LED | GP16 | On-board WS2812, per Waveshare's wiki; shows which computer is active |
 | USB to computer | USB-C | Built-in USB in device mode; the computer powers the board |
 
+The CH32V203 pin map is set once a dev board is chosen in phase 2.
+
 iPhones from the 15 onward supply power to USB-C accessories, so output 3 runs from the iPhone directly.
+
+### Output chip options
+
+Prices are approximate, from memory, not quotes. "TinyUSB" means the chip family has a port in [TinyUSB](https://github.com/hathach/tinyusb), checked on 2026-12-20, so DeskHop's USB descriptor code carries over.
+
+| Chip | Core | USB device | Approx. chip | Approx. dev board | TinyUSB | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| WCH CH32V203 | RISC-V, 144 MHz | Full speed | $0.30-0.50 | $2-3 | Yes | Leading candidate. Flash on chip; UART divides exactly to 3 Mbaud at 144 MHz; cheap boards widely available |
+| WCH CH32X035 | RISC-V, 48 MHz | Full speed, no crystal needed | $0.20-0.30 | about $2 | Yes | Fewest parts on a custom board; 3 Mbaud = 48 MHz / 16 |
+| RP2350 (RP2350-Zero; RP2354A on a custom board) | Cortex-M33, 150 MHz | Full speed | $1.00-1.50 | about $5 | Yes | Same SDK as the hub. RP2354A has 2 MB flash in the package but still needs a crystal and a core-regulator inductor |
+| RP2040 (RP2040-Zero) | Cortex-M0+, 133 MHz | Full speed | about $0.80 plus flash chip | about $3 | Yes | Same SDK as the hub; gets most of the dev-board saving with no new toolchain |
+| ST STM32C071 | Cortex-M0+, 48 MHz | Full speed, no crystal needed | $0.50-0.80 | about $10 (Nucleo) | Yes | Newer part; ST toolchain |
+| Puya PY32F0 (USB variants) | Cortex-M0+ | Full speed | about $0.20 | few | Yes | Very cheap; thin documentation |
+
+Not suitable: WCH CH552 (8051 core, no TinyUSB port), WCH CH32V003 (no USB hardware), CH9329 (fixed function, slow serial).
+
+**Recommendation:** prototype one output on a CH32V203 dev board in phase 2, alongside an RP2350-Zero as the known-good reference. Pick the output chip before the custom PCB. The output code is kept portable (protocol code in plain C, a thin board layer per chip) so the choice stays cheap to change.
 
 ### Isolator wiring (one per link)
 
@@ -125,9 +147,9 @@ ADuM1201 shown; ISO7721 or CA-IS3721 work the same way with their own pin number
 
 Each side gets a 100 nF capacitor between VDD and GND, close to the chip. The two grounds must never touch: that gap is the isolation.
 
-### Role strap and the RP2350 GPIO erratum
+### RP2350 GPIO erratum
 
-Early RP2350 chips (before the A4 stepping) have erratum E9, which makes weak pull-downs unreliable. The strap uses a pull-up and a hard tie to GND, which E9 does not affect, so any Pico 2 or RP2350-Zero stock works. DeskHop's board detection relied on pull-downs and is not carried over.
+Early RP2350 chips (before the A4 stepping) have erratum E9, which makes weak pull-downs unreliable. DeskHop-N uses no pin straps or pull-down detection (DeskHop's board auto-detection is not carried over), so any RP2350 stock works.
 
 ## Link protocol
 
@@ -277,23 +299,27 @@ The layout code is plain C with no hardware calls, so it also builds for the PC.
 
 ## Firmware structure
 
-One firmware file runs on every board. At boot it reads the GP28 strap and starts as hub or output. About half of DeskHop's code carries over, mainly the USB input parsing.
+One repo builds two firmware targets: `hub` and `output`. They share the protocol and framing code, so they cannot drift apart. About half of DeskHop's code carries over, mainly the USB input parsing, all of it in the hub build.
 
-### One image, two roles
+### Two build targets
 
-- `main()` reads GP28. Low starts the hub; high starts an output.
-- The RP2350's built-in USB controller is started as host on the hub and as device on an output. TinyUSB supports picking the role at runtime from version 0.17, which pico-sdk 2.1 and later include. Phase 1 confirms this. If it falls short, the same source builds two files, and outputs are still flashed only once.
-- Build for a 2 MB flash layout, so the image fits every Pico 2, RP2350-USB-A and RP2350-Zero variant.
+- `hub`: RP2350, pico-sdk 2.x. Built for a 2 MB flash layout so it fits both the Pico 2 and the RP2350-USB-A.
+- `output`: small (USB descriptor, link, LED). One board layer per output chip (`output/boards/rp2350`, `output/boards/ch32v203`, ...). Outputs are flashed once; after that only the hub is reflashed.
+- `common/` holds the protocol, framing (COBS, CRC) and USB descriptor definitions in plain C with no SDK calls, so every target and the host-side tests build them unchanged.
+- Builds run in containers (Dagger), one image per chip family, so a second toolchain needs no local setup.
 - Hub cores: core 0 runs the native USB host, input parsing, layout and routing. Core 1 runs the PIO-USB host task (as in DeskHop), the status screen, LEDs, screensaver and macros.
-- Both roles run a watchdog that reboots a hung board.
+- Both targets run a watchdog that reboots a hung board.
 
 ### Repo layout (target)
 
 ```
 deskhop-n/
-  common/   link (COBS, CRC, UART and PIO drivers), protocol, USB descriptors, role strap, scheduler
-  hub/      main, usb_host, input (HID parser, keyboard state), layout, router, hotkeys, screensaver, ui
+  common/   protocol, framing (COBS, CRC), USB descriptor definitions: plain C, no SDK
+  hub/      main, usb_host, input (HID parser, keyboard state), layout, router, hotkeys,
+            screensaver, ui, link drivers (UART and PIO), scheduler
   output/   main, usb_device, led
+    boards/ rp2350/, ch32v203/ (UART, LED and USB setup per chip)
+  build/    Dagger pipelines, one container per chip family
   config/   desk.h (your desk), desk.example.h
   test/     host-side tests: layout, framing, HID parser against recorded device descriptors
   tools/    layout-check
@@ -309,9 +335,9 @@ deskhop-n/
 | `usb.c` (host callbacks) | `hub/usb_host`, without the A/B role logic |
 | `keyboard.c` (combining keyboards, hotkey matching) | `hub/input` and `hub/hotkeys`; the hotkey table moves to `desk.h` |
 | `mouse.c` (acceleration, report extraction, macOS nudge) | `hub`; the switching logic is replaced by the layout model |
-| `usb_descriptors.c` | `output`, with full-rollover keyboard (ID 8) and a new product ID |
-| `uart.c`, `setup.c` (DMA receive ring) | `common/link`, generalised to any UART or PIO link |
-| `tasks.c` (scheduler, watchdog) | `common` |
+| `usb_descriptors.c` | `common` (descriptor definitions) and `output`, with full-rollover keyboard (ID 8) and a new product ID |
+| `uart.c`, `setup.c` (DMA receive ring) | `hub` link drivers, generalised to any UART or PIO link; the output boards get their own small UART layer |
+| `tasks.c` (scheduler, watchdog) | `hub` |
 | `ramdisk.c`, `disk/`, `webconfig/`, `protocol.c` config API, flash settings, firmware copy, board auto-detection | Removed |
 
 DeskHop is GPL-3.0, so DeskHop-N stays GPL-3.0 and keeps the original copyright headers on carried-over files.
@@ -320,18 +346,28 @@ DeskHop is GPL-3.0, so DeskHop-N stays GPL-3.0 and keeps the original copyright 
 
 The current DeskHop stays connected throughout. The prototype plugs into spare ports with a second keyboard and mouse until phase 5 passes.
 
-1. **Toolchain and single image.** Move to pico-sdk 2.x, set up the folder layout, and build one image with the strap check and Debug Probe log output.
-   - Exit: the same file boots as hub on the Pico 2 and as output on an RP2350-Zero, and each shows its role on its LED.
-2. **One output over one link.** Output firmware with the fixed descriptor; the hub sends scripted reports over link 1 through an isolator.
-   - Exit: a computer sees DeskHop-N, receives typed text and mouse moves, and wakes from sleep. A one-hour soak shows zero CRC errors. Link latency is measured.
+1. **Toolchains and folder layout.** Containerised builds for the hub (pico-sdk 2.x) and the output (RP2350 and CH32V203), the new folder layout, and Debug Probe log output on the hub.
+   - Exit: one command builds `hub.uf2` and an output file per chip; the hub boots on the Pico 2 and blinks its LED.
+2. **One output over one link.** Output firmware with the fixed descriptor, on an RP2350-Zero and on a CH32V203 dev board; the hub sends scripted reports over link 1 through an isolator.
+   - Exit: a computer sees DeskHop-N from both output chips, receives typed text and mouse moves, and wakes from sleep. A one-hour soak shows zero CRC errors. Link latency is measured. The output chip is chosen.
 3. **Hub input.** Both host ports: Bolt receiver on the native port, wired keyboard on the PIO-USB port. Port DeskHop's input parsing. Swap the two devices once to confirm each works on either port.
    - Exit: the Lift and keyboard work fully on one computer through the hub, including media keys, scrolling and keyboard LEDs.
 4. **Three links.** Add link 2 (uart1) and link 3 (PIO UART), STATUS heartbeats, offline handling, hotkey switching and LED colours.
    - Exit: hotkeys switch between all three computers, and unplugging any one leaves the other two working.
 5. **Layout model.** `desk.h`, layout-check with host tests, pointer movement and crossing, thresholds, and the macOS multi-monitor handling.
    - Exit: the real desk layout works end to end with no dead zones and no accidental crossings, including on the iPhone.
-6. **Polish.** Screensaver on the hub, status screen, macros, move the hub to the RP2350-USB-A, enclosure, then a KiCad board once the wiring has settled.
+6. **Polish.** Screensaver on the hub, status screen, macros, move the hub to the RP2350-USB-A, enclosure, then the custom PCB below once the wiring has settled.
    - Exit: it replaces the current DeskHop in daily use.
+
+## Custom PCB (later, after phase 5)
+
+One board in one enclosure: a hub section plus 4 output sections, with 3 populated for this desk. It is DeskHop v1.1's isolated-section idea repeated four times. All the computers are at one desk, so a single box with cables out is simplest. Firmware changes only by a board pin-map file per target.
+
+- **Hub section:** an RP2350 (or RP2354A, with flash in the package), two USB-A input sockets on board, an SWD header, and a USB-C power input with a diode or load switch so it can never back-feed a computer. That fixes the RP2350-USB-A's weak spots.
+- **Each output section:** its own ground island separated by a slot, a 2-channel isolator such as the CA-IS3721, the output chip, a regulator powered from that computer's USB-C, ESD protection on the USB lines as in DeskHop v1.1, and a BOOT button. The section's USB-C port is also its flashing port.
+- **Output chip:** whichever passes phase 2. The CH32X035 needs the fewest parts (no crystal); the CH32V203 and RP2354A need a crystal, and the RP2354A also needs a core-regulator inductor. With roughly $1-1.50 of difference per section in chip and support parts, a 4-output board saves about $4-6.
+- **Assembly:** JLCPCB assembly with common LCSC parts. Rough guess: $20-40 per assembled board in a run of 5, on a board around 70 x 50 mm.
+- **Alternative layout:** a hub board plus small output "pods" on 4-wire cables (3V3, GND, TX, RX in the hub's ground domain, with the isolator on the pod). It scales by adding pods and lets each pod sit by its computer, at the cost of more connectors.
 
 ## Parts list
 
@@ -341,7 +377,8 @@ About $85-130 with spares, the debug probe and the status screen, or about $50-7
 | --- | --- | --- | --- |
 | Raspberry Pi Pico 2 (Pico 2 H has headers fitted) | 2 (1 spare) | $5-7 | Development hub |
 | [Waveshare RP2350-USB-A](https://www.waveshare.com/rp2350-usb-a.htm) | 1 | about $6 | Planned final hub; remove R13 before use |
-| [Waveshare RP2350-Zero](https://www.waveshare.com/rp2350-zero.htm) | 4 (1 spare) | about $5 | Outputs |
+| [Waveshare RP2350-Zero](https://www.waveshare.com/rp2350-zero.htm) | 1 | about $5 | Known-good reference output |
+| CH32V203 dev board (pick one with USB-C and the UART pins broken out) | 4 (1 spare) | $2-3 | Outputs, if the CH32V203 passes phase 2 |
 | 2-channel isolator: ADuM1201, ISO7721 or CA-IS3721, as a breakout module or SOIC-8 on an adapter board | 4 | $2-8 | One per link |
 | Raspberry Pi Debug Probe | 1 | about $12 | Flashing and logs for every board without replugging |
 | Micro-USB OTG adapter (micro-B plug to USB-A socket) | 1 | $2-4 | Pico 2's native USB input port |
@@ -362,7 +399,7 @@ The largest risk is the RP2350's native USB host with the Bolt receiver (keyboar
 | --- | --- | --- |
 | Native host mishandles the Bolt receiver | Missing buttons, dropped input or failed enumeration | Swap ports: Bolt receiver on PIO-USB, keyboard on native; tested in phase 3 |
 | Both devices misbehave on the native port | Only one input works | USB hub on the PIO-USB port for both devices |
-| TinyUSB cannot pick host or device at runtime | No single firmware file | Two build targets from one source; outputs still flashed once |
+| CH32V203 USB or UART misbehaves in phase 2 | That chip is not usable as an output | RP2350-Zero or RP2040-Zero outputs; same output code with a different board layer |
 | iPhone does not handle absolute pointer reports well | Cursor lands in the wrong place on C | Run the [iOS pointer test](testing/ios-pointer.md); fall back to relative mode with edge pinning, or hotkey-only switching for C |
 | macOS edge-nudge workaround is unreliable across B's three monitors | Pointer sticks between B's monitors | Same behaviour as today's DeskHop; revisit in phase 5 |
 | PIO UART errors at 3 Mbaud | Error counts rise on links 3 and 4 | Drop all links to 1 Mbaud |
