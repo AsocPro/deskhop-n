@@ -1,6 +1,6 @@
 # DeskHop-N design: hub and outputs
 
-Status: design agreed, nothing built yet. Last updated 2026-12-20.
+Status: design agreed, nothing built yet. Last updated 2026-12-21.
 
 DeskHop-N shares one keyboard and mouse across several computers ("N devices"). It uses a dedicated hub board plus one output board per computer. It starts from [DeskHop](https://github.com/hrvach/deskhop)'s code but is a new design. The current DeskHop stays in daily use while this is built beside it.
 
@@ -32,6 +32,7 @@ DeskHop-N shares one keyboard and mouse across several computers ("N devices"). 
 | Hub USB input | Two ports, both active: the RP2350's built-in USB as host, plus PIO-USB on GP12/13 | One port per input device, so no USB hub; if a device misbehaves on one port, swap cables |
 | Output boards | One small USB microcontroller per computer; chip still open, CH32V203 the leading candidate (see [Output chip options](#output-chip-options)) | An output is a passthrough; a cheaper chip saves about $2-3 per output on dev boards |
 | Firmware | Two build targets from one repo: `hub` and `output`, sharing the protocol code | Outputs carry no hub code; shared protocol code keeps the two in step |
+| Output interface | A versioned link protocol, [docs/protocol.md](protocol.md), with a conformance test | Any chip that passes the test is a drop-in output, so a shortage or discontinued part means porting one small board layer |
 | Build toolchains | Containerised builds (Dagger), one per chip family | A second chip family costs no local setup |
 | Codebase | This repo, seeded with upstream DeskHop history, then restructured | Keeps attribution and the input-parsing fixes; allows a clean design |
 | Outputs vs CH9329 chips | Programmable microcontrollers | CH9329 is capped near 115200 baud (about 500 Hz mouse) and has fixed report formats |
@@ -153,77 +154,15 @@ Early RP2350 chips (before the A4 stepping) have erratum E9, which makes weak pu
 
 ## Link protocol
 
-Each link carries small framed messages at 3 Mbaud: finished USB reports from hub to output, and a status heartbeat back. A mouse report crosses in about 53 us, so the link adds nothing noticeable on top of USB's own 1 ms polling.
+The full specification is [docs/protocol.md](protocol.md). It is the contract every output board meets, whatever its chip, and it includes the conformance test a new output must pass. In short:
 
-### Physical layer
+- UART at 3 Mbaud (1 Mbaud as a fallback build option), 8N1, through an isolator.
+- COBS framing with a CRC-16 per frame, so noise costs one frame and never desyncs the link.
+- Hub to output: HID_REPORT, SET_ACTIVE, PING, and an optional ENTER_BOOTSEL. Output to hub: STATUS (a 100 ms heartbeat with USB state and keyboard LEDs) and ACK. Nothing else from a computer reaches the hub.
+- Keyboard reports carry full state and are resent while keys are held. An output releases all keys if the hub goes quiet for 300 ms, and the hub marks an output offline after 300 ms without STATUS.
+- An absolute mouse frame crosses in about 53 us, so the link adds nothing noticeable on top of USB's 1 ms polling.
 
-- UART, 8 data bits, no parity, 1 stop bit, 3,000,000 baud, no flow control.
-- All boards run at 144 MHz. That divides exactly to 3 Mbaud on the hardware UARTs (divisor 3.0) and the PIO UARTs (8x oversampling at 24 MHz), and it is a multiple of 12 MHz, which the PIO-USB input port needs.
-- If a link shows errors, drop every board to 1 Mbaud in the config. Latency stays under 0.2 ms.
-- Receive uses a DMA ring buffer per link, as DeskHop does today, generalised to any UART or PIO state machine.
-
-### Framing
-
-A frame is COBS-encoded and ends with a single 0x00 byte, so a receiver can always find the next frame after noise. Decoded, a frame is:
-
-| Byte(s) | Field | Notes |
-| --- | --- | --- |
-| 0 | type | Message type, tables below |
-| 1 | seq | Per-link counter; used to acknowledge reliable messages |
-| 2 to n-3 | payload | 0 to 60 bytes |
-| last 2 | crc | CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over type, seq and payload |
-
-A frame with a bad CRC, a bad length or an unknown type is dropped and counted. This replaces DeskHop's fixed 12-byte packets and 1-byte XOR checksum.
-
-### Messages, hub to output
-
-| Type | Name | Payload | Delivery | What the output does |
-| --- | --- | --- | --- | --- |
-| 0x01 | HID_REPORT | interface, report ID, report bytes | Latest state, not acknowledged | Sends it to the computer unchanged |
-| 0x02 | SET_ACTIVE | active flag, RGB colour, LED pattern | Acknowledged | Sets its LED |
-| 0x03 | PING | hub uptime in ms (4 bytes) | Not acknowledged | Replies with STATUS |
-| 0x7E | ENTER_BOOTSEL | 8-byte magic value | Acknowledged | Reboots into USB flashing mode, only if compiled in |
-
-### Messages, output to hub
-
-| Type | Name | Payload | When |
-| --- | --- | --- | --- |
-| 0x81 | STATUS | protocol version, firmware version, USB state, host protocol (boot or report), keyboard LED bits, error count | On any change, and every 100 ms as the heartbeat |
-| 0x82 | ACK | the seq being acknowledged | After each acknowledged message |
-
-The hub accepts only these two types from an output, each at its fixed length.
-
-### Reliability
-
-- Keyboard and absolute mouse reports carry full state (every held key; pointer position and buttons), so a lost frame is corrected by the next one.
-- To cover a lost key release, the hub resends the current keyboard report 20 ms after each change and every 50 ms while any key is held.
-- Relative mouse reports (gaming mode) are deltas: a lost one costs a few pixels. Errors are counted and shown in the hub's status.
-- Acknowledged messages are retried every 10 ms, up to 5 times. The output ignores a repeated seq.
-- An output with no STATUS for 300 ms is marked offline. Its screens act as walls and its hotkey does nothing until it returns, so the rest of the desk keeps working.
-
-### What the output firmware does
-
-1. Enumerates with a fixed USB descriptor: keyboard (boot-capable, report ID 1), absolute mouse (2), media keys (3), system keys (4), relative mouse (5), vendor channel (6, reserved), full-rollover keyboard (8). IDs 1 to 6 match DeskHop's.
-2. Uses its own USB product ID and name (DeskHop-N), so it can sit on the same computers as the current DeskHop during testing.
-3. Sends each HID_REPORT to the computer. If the computer has switched the keyboard to boot protocol, converts keyboard reports to the 8-byte boot form and drops the rest, as DeskHop does.
-4. Wakes a suspended computer when a report arrives.
-5. Reports keyboard LED changes and USB state in STATUS.
-
-The descriptor is the one thing that would force reflashing outputs, so it is defined generously up front and versioned. The hub shows a warning if an output's protocol version does not match.
-
-### Latency and bandwidth
-
-| Step | Time |
-| --- | --- |
-| Absolute mouse frame on the wire (16 bytes incl. framing) | 53 us |
-| Hub and output processing | about 20 to 50 us (to measure in phase 2) |
-| USB polling by the computer (1 ms interval) | 0 to 1 ms, as with any 1000 Hz mouse |
-
-A 1000 Hz mouse uses about 16 KB/s, 5% of one link. Only the active computer's link carries input.
-
-### Trust model
-
-The hub is the only trusted board. A computer can talk only to its own output, over USB. The output passes nothing from the computer to the hub except keyboard LED bits and USB state, so a compromised computer cannot type into the others or reach the hub. Commands such as ENTER_BOOTSEL flow only from hub to output. DeskHop's link was symmetric, which is why it needed its UART hardening.
+The hub runs at 144 MHz. That divides exactly to 3 Mbaud on the hardware UARTs (divisor 3.0) and the PIO UARTs (8x oversampling at 24 MHz), and it is a multiple of 12 MHz, which the PIO-USB input port needs. Each output chip picks its own clock to meet the protocol's 2% baud tolerance.
 
 ## Layout model
 
@@ -322,9 +261,9 @@ deskhop-n/
   build/    Dagger pipelines, one container per chip family
   config/   desk.h (your desk), desk.example.h
   test/     host-side tests: layout, framing, HID parser against recorded device descriptors
-  tools/    layout-check
+  tools/    layout-check, conformance/ (output conformance test, see protocol.md)
   hw/       wiring notes and photos; a KiCad board later
-  docs/     this design, test procedures
+  docs/     this design, protocol.md (link contract), hardware/bom.md, test procedures
 ```
 
 ### What carries over from DeskHop
@@ -348,48 +287,53 @@ The current DeskHop stays connected throughout. The prototype plugs into spare p
 
 1. **Toolchains and folder layout.** Containerised builds for the hub (pico-sdk 2.x) and the output (RP2350 and CH32V203), the new folder layout, and Debug Probe log output on the hub.
    - Exit: one command builds `hub.uf2` and an output file per chip; the hub boots on the Pico 2 and blinks its LED.
-2. **One output over one link.** Output firmware with the fixed descriptor, on an RP2350-Zero and on a CH32V203 dev board; the hub sends scripted reports over link 1 through an isolator.
-   - Exit: a computer sees DeskHop-N from both output chips, receives typed text and mouse moves, and wakes from sleep. A one-hour soak shows zero CRC errors. Link latency is measured. The output chip is chosen.
+2. **One output over one link.** Output firmware with the fixed descriptor, on an RP2350-Zero and on a CH32V203 dev board. Write the [conformance test](protocol.md#conformance-test) script and run it against both. Then the hub sends scripted reports over link 1 through an isolator.
+   - Exit: both output chips pass the conformance test, including the one-hour soak. A computer sees DeskHop-N through the hub and isolator, receives typed text and mouse moves, and wakes from sleep. Link latency is measured. The output chip is chosen.
 3. **Hub input.** Both host ports: Bolt receiver on the native port, wired keyboard on the PIO-USB port. Port DeskHop's input parsing. Swap the two devices once to confirm each works on either port.
    - Exit: the Lift and keyboard work fully on one computer through the hub, including media keys, scrolling and keyboard LEDs.
 4. **Three links.** Add link 2 (uart1) and link 3 (PIO UART), STATUS heartbeats, offline handling, hotkey switching and LED colours.
    - Exit: hotkeys switch between all three computers, and unplugging any one leaves the other two working.
 5. **Layout model.** `desk.h`, layout-check with host tests, pointer movement and crossing, thresholds, and the macOS multi-monitor handling.
    - Exit: the real desk layout works end to end with no dead zones and no accidental crossings, including on the iPhone.
-6. **Polish.** Screensaver on the hub, status screen, macros, move the hub to the RP2350-USB-A, enclosure, then the custom PCB below once the wiring has settled.
+6. **Polish.** Screensaver on the hub, status screen, macros, move the hub to the RP2350-USB-A, enclosure, then the carrier PCB (see [Build options](#build-options-and-rough-costs)) once the wiring has settled.
    - Exit: it replaces the current DeskHop in daily use.
 
-## Custom PCB (later, after phase 5)
+## Build options and rough costs
+
+Three ways to build the finished unit for three computers. All prices are rough estimates from memory, not quotes. They exclude the USB cables to each computer, which every option needs. Shipping and import charges can be a large share of a small order and are not counted except where stated. The full parts list for the first two options is in [docs/hardware/bom.md](hardware/bom.md).
+
+| | Hand-wired dev boards | Carrier PCB + dev boards | Fully custom assembled PCB |
+| --- | --- | --- | --- |
+| What it is | Hub dev board, output dev boards and SOIC-8 isolators wired on perfboard | A bare 2-layer PCB: dev boards plug or solder on, isolators solder straight on | Every chip soldered onto one board by JLCPCB |
+| Parts | about $32-54 | about $26-48 | about $8-10 per board |
+| Board and fabrication | perfboard, in the parts figure | about $16-30 for 5 bare PCBs with shipping, headers and an enclosure | about $115-150 for 5 assembled boards with shipping (about $25-30 each) |
+| Cash out for one desk | **about $32-54** | **about $42-78** | **about $115-150**, leaving 4 spare boards |
+| Size | about 100 x 70 mm board, a box around 110 x 80 x 25 mm | about 80 x 50 mm, a box around 90 x 60 x 25 mm | about 70 x 50 mm, a box around 75 x 55 x 15 mm |
+| Design effort | none | a few hours: mostly connectors and traces | about 10-30 hours of schematic and layout, plus a realistic chance of a second revision |
+| Build effort | several hours of point-to-point wiring | about an hour of soldering headers and isolators | none; it arrives assembled |
+| Swapping an output chip | rewire | plug in a different dev board, if its footprint fits | new board revision |
+
+Where the custom board's cost goes (rough):
+
+- **Parts:** the hub section is about $3 (RP2350, flash, crystal, regulator, 2 USB-A sockets, ESD protection). Each output section is about $1.25 (CH32X035, CA-IS3721 isolator, regulator, USB-C, ESD protection, LED, button).
+- **Assembly** is most of it: about $8 setup, plus about $3 for each unique "extended" part. With around 10 of those that is about $30, before shipping.
+
+**Decision: the carrier PCB is the target build.** It costs about the same as hand-wiring, has no loose wires, fits a box about two-thirds the size, and keeps the dev boards swappable if a chip goes out of stock. The bench prototype in phases 2-4 is hand-wired with the same chips, so it proves the carrier's circuit.
+
+A fully custom board is worth it only for a polished, pocket-sized unit, or for building 3 or more units for other people. It costs about $25-30 a unit in a run of 5, less at 10 or more.
+
+### Custom PCB (only if wanted after phase 6)
 
 One board in one enclosure: a hub section plus 4 output sections, with 3 populated for this desk. It is DeskHop v1.1's isolated-section idea repeated four times. All the computers are at one desk, so a single box with cables out is simplest. Firmware changes only by a board pin-map file per target.
 
 - **Hub section:** an RP2350 (or RP2354A, with flash in the package), two USB-A input sockets on board, an SWD header, and a USB-C power input with a diode or load switch so it can never back-feed a computer. That fixes the RP2350-USB-A's weak spots.
 - **Each output section:** its own ground island separated by a slot, a 2-channel isolator such as the CA-IS3721, the output chip, a regulator powered from that computer's USB-C, ESD protection on the USB lines as in DeskHop v1.1, and a BOOT button. The section's USB-C port is also its flashing port.
 - **Output chip:** whichever passes phase 2. The CH32X035 needs the fewest parts (no crystal); the CH32V203 and RP2354A need a crystal, and the RP2354A also needs a core-regulator inductor. With roughly $1-1.50 of difference per section in chip and support parts, a 4-output board saves about $4-6.
-- **Assembly:** JLCPCB assembly with common LCSC parts. Rough guess: $20-40 per assembled board in a run of 5, on a board around 70 x 50 mm.
-- **Alternative layout:** a hub board plus small output "pods" on 4-wire cables (3V3, GND, TX, RX in the hub's ground domain, with the isolator on the pod). It scales by adding pods and lets each pod sit by its computer, at the cost of more connectors.
+- **Alternative layout:** a hub board plus small output "pods" on 4-wire cables (3V3, GND, TX, RX in the hub's ground domain, with the isolator on the pod). It scales by adding pods and lets each pod sit by its computer, at the cost of more connectors. It also copes better with parts shortages, because each pod can be redesigned on its own.
 
 ## Parts list
 
-About $85-130 with spares, the debug probe and the status screen, or about $50-70 for the bare three-computer build. Prices are approximate single-unit figures from memory, not quotes.
-
-| Part | Qty | Approx. each (USD) | Purpose |
-| --- | --- | --- | --- |
-| Raspberry Pi Pico 2 (Pico 2 H has headers fitted) | 2 (1 spare) | $5-7 | Development hub |
-| [Waveshare RP2350-USB-A](https://www.waveshare.com/rp2350-usb-a.htm) | 1 | about $6 | Planned final hub; remove R13 before use |
-| [Waveshare RP2350-Zero](https://www.waveshare.com/rp2350-zero.htm) | 1 | about $5 | Known-good reference output |
-| CH32V203 dev board (pick one with USB-C and the UART pins broken out) | 4 (1 spare) | $2-3 | Outputs, if the CH32V203 passes phase 2 |
-| 2-channel isolator: ADuM1201, ISO7721 or CA-IS3721, as a breakout module or SOIC-8 on an adapter board | 4 | $2-8 | One per link |
-| Raspberry Pi Debug Probe | 1 | about $12 | Flashing and logs for every board without replugging |
-| Micro-USB OTG adapter (micro-B plug to USB-A socket) | 1 | $2-4 | Pico 2's native USB input port |
-| USB-C OTG adapter (USB-C plug to USB-A socket) | 1 | $2-4 | RP2350-USB-A's native USB input port |
-| 5 V 2 A USB power supply and a USB-C breakout wired to VBUS (Pico 2) or VSYS (RP2350-USB-A) and GND | 1 | $5-10 | Hub power |
-| USB-A socket breakout and two 27 ohm resistors | 1 | about $2 | Pico 2's PIO-USB input port on GP12/13 |
-| 0.96 in or 1.3 in I2C OLED (SSD1306 or SH1106) | 1 | $3-5 | Status screen, phase 6 |
-| USB-C cables to the computers (C to C for the iPhone) | 3 | $3-5 | Outputs to computers |
-| Perfboard, pin headers, 100 nF capacitors, hookup wire | 1 lot | about $10 | Assembly |
-
-Isolator breakout pinouts vary between sellers. Match each one to the isolator wiring table before soldering.
+See [docs/hardware/bom.md](hardware/bom.md) for the full bill of materials: core parts, carrier-only and hand-wired-only parts, development tools, totals, and the carrier's connection list.
 
 ## Risks and open questions
 
@@ -399,11 +343,12 @@ The largest risk is the RP2350's native USB host with the Bolt receiver (keyboar
 | --- | --- | --- |
 | Native host mishandles the Bolt receiver | Missing buttons, dropped input or failed enumeration | Swap ports: Bolt receiver on PIO-USB, keyboard on native; tested in phase 3 |
 | Both devices misbehave on the native port | Only one input works | USB hub on the PIO-USB port for both devices |
+| An output chip becomes scarce or is discontinued | Cannot build more outputs | Port the output board layer to another chip from [Output chip options](#output-chip-options) and run the conformance test |
 | CH32V203 USB or UART misbehaves in phase 2 | That chip is not usable as an output | RP2350-Zero or RP2040-Zero outputs; same output code with a different board layer |
 | iPhone does not handle absolute pointer reports well | Cursor lands in the wrong place on C | Run the [iOS pointer test](testing/ios-pointer.md); fall back to relative mode with edge pinning, or hotkey-only switching for C |
 | macOS edge-nudge workaround is unreliable across B's three monitors | Pointer sticks between B's monitors | Same behaviour as today's DeskHop; revisit in phase 5 |
 | PIO UART errors at 3 Mbaud | Error counts rise on links 3 and 4 | Drop all links to 1 Mbaud |
-| Descriptor needs a change after outputs are installed | Outputs need reflashing once | Generous, versioned descriptor; ENTER_BOOTSEL command as an emergency path |
+| Descriptor needs a change after outputs are installed | Outputs need reflashing once | Generous, versioned descriptor (a major protocol version change); ENTER_BOOTSEL command as an emergency path |
 
 **Open questions**
 
