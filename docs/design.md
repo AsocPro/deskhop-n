@@ -28,8 +28,8 @@ DeskHop-N shares one keyboard and mouse across several computers ("N devices"). 
 | Where the logic lives | One hub holds pointer, layout, hotkeys, macros and all state | No state to keep in sync between boards; outputs stay simple |
 | Hub power | Dedicated hub on its own wall supply | Works with any computer off; all outputs are identical |
 | Hub to output wiring | One dedicated, isolated serial link per output | Faults stay on one link; full duplex; no polling |
-| Hub chip | Raspberry Pi Pico 2 (RP2350) | Two hardware UARTs plus three PIO blocks for more links |
-| Hub USB input | RP2350's built-in USB controller as host; PIO-USB as a fallback build | Frees CPU and PIO blocks; the fallback covers devices the native host mishandles |
+| Hub chip | RP2350: Raspberry Pi Pico 2 for development, Waveshare RP2350-USB-A planned as the final hub | Two hardware UARTs plus three PIO blocks for links; the Pico 2 has an SWD header, the USB-A board has a second input port built in |
+| Hub USB input | Two ports, both active: the RP2350's built-in USB as host, plus PIO-USB on GP12/13 | One port per input device, so no USB hub; if a device misbehaves on one port, swap cables |
 | Output boards | Waveshare RP2350-Zero, one per computer | USB-C, small, castellated for a later PCB |
 | Firmware | One image for every board; a strap pin picks hub or output | One build, nothing to mix up |
 | Codebase | This repo, seeded with upstream DeskHop history, then restructured | Keeps attribution and the input-parsing fixes; allows a clean design |
@@ -44,47 +44,62 @@ DeskHop-N shares one keyboard and mouse across several computers ("N devices"). 
 | B | macOS | 3, side by side | Main computer |
 | C | iOS (iPhone 17 Pro, USB-C) | Phone screen, right of B's three monitors | Treated as a normal absolute-pointer screen; see [iOS pointer test](testing/ios-pointer.md) |
 
-Inputs: Logitech Lift mouse on a Logi Bolt receiver, plus a wired keyboard. Both plug into the hub through a small USB hub.
+Inputs: Logitech Lift mouse on a Logi Bolt receiver, plus a wired keyboard. Each gets its own hub input port; a USB hub is not needed.
 
 ## System overview
 
 ```
-                 wall 5 V
-                     |
- [keyboard] --+  +---+------------------+
-              +--+ HUB  (Pico 2)        |--uart0--[iso]--[Output 1: RP2350-Zero]--USB-C--> PC A (Linux)
- [Bolt rx] ---+  | USB host for inputs  |--uart1--[iso]--[Output 2: RP2350-Zero]--USB-C--> PC B (macOS)
-  (USB hub)      | pointer + layout map |--PIO----[iso]--[Output 3: RP2350-Zero]--USB-C--> C  (iPhone)
-                 | hotkeys, macros      |--PIO----[iso]--( spare link 4 )
-                 | only board reflashed |
-                 +----------------------+
+                        wall 5 V
+                            |
+ [Bolt rx] --native USB--+--+-------------------+
+                         | HUB (RP2350)         |--uart0--[iso]--[Output 1: RP2350-Zero]--USB-C--> PC A (Linux)
+ [keyboard] --PIO-USB----+ two USB host ports   |--uart1--[iso]--[Output 2: RP2350-Zero]--USB-C--> PC B (macOS)
+                         | pointer + layout map |--PIO----[iso]--[Output 3: RP2350-Zero]--USB-C--> C  (iPhone)
+                         | hotkeys, macros      |--PIO----[iso]--( spare link 4 )
+                         | only board reflashed |
+                         +----------------------+
 ```
 
 The hub owns the keyboard and mouse and decides where input goes. Each output board only passes finished reports to its computer over USB-C, and reports keyboard LED state and USB state back. Each isolator keeps the hub's ground apart from that computer's ground.
 
 ## Hardware and pin maps
 
-The hub is a Pico 2 on its own 5 V supply. Each output is an RP2350-Zero powered by its computer. Every link crosses a 2-channel digital isolator, wired the same way as DeskHop v1.1. Pin choices are a first plan: check each against the board's official pinout before soldering.
+The hub is an RP2350 board on its own 5 V supply: a Pico 2 during development, and probably a Waveshare RP2350-USB-A once the firmware settles. Both use the same pin map and the same firmware. Each output is an RP2350-Zero powered by its computer. Every link crosses a 2-channel digital isolator, wired the same way as DeskHop v1.1. Pin choices are a first plan: check each against the board's official pinout before soldering.
 
-### Hub: Raspberry Pi Pico 2
+### Hub pin map (Pico 2 and RP2350-USB-A)
 
-| Function | GPIO | Pico 2 pin | Notes |
-| --- | --- | --- | --- |
-| Link 1 TX / RX | GP0 / GP1 | 1 / 2 | Hardware uart0 |
-| Link 2 TX / RX | GP4 / GP5 | 6 / 7 | Hardware uart1 |
-| Link 3 TX / RX | GP6 / GP7 | 9 / 10 | PIO UART on PIO2 |
-| Link 4 TX / RX (spare) | GP8 / GP9 | 11 / 12 | PIO UART on PIO2 |
-| PIO-USB fallback D+ / D- | GP14 / GP15 | 19 / 20 | Same pins as DeskHop; 27 ohm series resistor on each |
-| Status screen SDA / SCL | GP26 / GP27 | 31 / 32 | I2C1, SSD1306 or SH1106 OLED (later phase) |
-| Role strap | GP28 | 34 | Tied to GND = hub |
-| Status LED | GP25 | on board | Pico 2's own LED |
-| 5 V in | VBUS | 40 | From the wall supply; also powers the USB input port |
-| Native USB host | micro-USB | on board | Micro-USB OTG adapter to a USB-A socket, then a small USB hub |
+| Function | GPIO | Pico 2 pin | RP2350-USB-A | Notes |
+| --- | --- | --- | --- | --- |
+| Link 1 TX / RX | GP0 / GP1 | 1 / 2 | header | Hardware uart0 |
+| Link 2 TX / RX | GP4 / GP5 | 6 / 7 | header | Hardware uart1 |
+| Link 3 TX / RX | GP6 / GP7 | 9 / 10 | header | PIO UART on PIO2 |
+| Link 4 TX / RX (spare) | GP8 / GP9 | 11 / 12 | header | PIO UART on PIO2 |
+| PIO-USB input port D+ / D- | GP12 / GP13 | 16 / 17 | built-in USB-A socket | 27 ohm series resistor on each (on the Pico 2, wire a USB-A socket) |
+| Status screen SDA / SCL | GP26 / GP27 | 31 / 32 | header | I2C1, SSD1306 or SH1106 OLED (later phase) |
+| Role strap | GP28 | 34 | header | Tied to GND = hub |
+| Status LED | GP25 / GP16 | on board | on board | Pico 2 plain LED on GP25; RP2350-USB-A WS2812 on GP16 |
+| 5 V in | VBUS / VSYS | 40 (VBUS) | header VSYS pin | From the wall supply; also powers both USB input ports |
+| Native USB input port | micro-USB / USB-C | on board | on board | OTG adapter to a USB-A socket |
 
-- With the PIO-USB fallback built in, PIO0 and PIO1 belong to it, so the hub has 4 links. Without it, links can also go on PIO0 and PIO1, up to 8.
-- Alternative to the USB hub: Bolt receiver on the native port and keyboard on the PIO-USB port. Still 4 links.
-- Never plug the hub's micro-USB into a computer while 5 V is on VBUS: the supply would feed back into the computer. Flash and debug the hub over SWD with a Raspberry Pi Debug Probe instead.
+- The PIO-USB port uses PIO0 and PIO1, so the hub has 4 links. A build without the PIO-USB port could put links on PIO0 and PIO1 too, up to 8, with a USB hub on the native port for the inputs.
+- Never plug the hub's own USB port into a computer while the wall supply is connected: the 5 V would feed back into the computer.
 - The wall supply should give at least 1 A at 5 V.
+
+### Development hub: Raspberry Pi Pico 2
+
+- SWD header for the Raspberry Pi Debug Probe: flash and read logs without unplugging anything. That matters while the hub is reflashed many times a day.
+- The PIO-USB input port needs a USB-A socket breakout wired to GP12/13 with two 27 ohm resistors, as DeskHop does.
+
+### Final hub: Waveshare RP2350-USB-A
+
+From Waveshare's [schematic](https://files.waveshare.com/wiki/RP2350-USB-A/RP2350-USB-A.pdf):
+
+- 18-pin header with GPIO 0-10, GPIO 26-29, 3V3, GND and VSYS. Every hub pin above is on it.
+- Built-in USB-A socket on GP12/13 with 27 ohm resistors, powered from VSYS.
+- USB-C VBUS connects straight to VSYS with no diode. Feeding 5 V into the VSYS pin powers both USB ports, so USB-C works as a host port through an OTG adapter. It also means the USB-C port must never be plugged into a computer while the wall supply is connected.
+- SWD is not brought out. Flashing: disconnect the wall supply, connect USB-C to a computer, and hold BOOT while resetting.
+- Remove resistor R13 (a 1.5 k pull-up on the USB-A D+ line) before use. Waveshare's FAQ requires this for USB-A host mode with low-speed keyboards or hot-plugging, and many wired keyboards are low-speed.
+- 2 MB flash, WS2812 on GP16, BOOT and RESET buttons, 33 x 17.5 mm.
 
 ### Output: Waveshare RP2350-Zero
 
@@ -121,7 +136,7 @@ Each link carries small framed messages at 3 Mbaud: finished USB reports from hu
 ### Physical layer
 
 - UART, 8 data bits, no parity, 1 stop bit, 3,000,000 baud, no flow control.
-- All boards run at 144 MHz. That divides exactly to 3 Mbaud on the hardware UARTs (divisor 3.0) and the PIO UARTs (8x oversampling at 24 MHz), and it is a multiple of 12 MHz, which the PIO-USB fallback needs.
+- All boards run at 144 MHz. That divides exactly to 3 Mbaud on the hardware UARTs (divisor 3.0) and the PIO UARTs (8x oversampling at 24 MHz), and it is a multiple of 12 MHz, which the PIO-USB input port needs.
 - If a link shows errors, drop every board to 1 Mbaud in the config. Latency stays under 0.2 ms.
 - Receive uses a DMA ring buffer per link, as DeskHop does today, generalised to any UART or PIO state machine.
 
@@ -268,8 +283,8 @@ One firmware file runs on every board. At boot it reads the GP28 strap and start
 
 - `main()` reads GP28. Low starts the hub; high starts an output.
 - The RP2350's built-in USB controller is started as host on the hub and as device on an output. TinyUSB supports picking the role at runtime from version 0.17, which pico-sdk 2.1 and later include. Phase 1 confirms this. If it falls short, the same source builds two files, and outputs are still flashed only once.
-- Build for a 2 MB flash layout, so the image fits every Pico 2 and RP2350-Zero variant.
-- Hub cores: core 0 runs USB host, input parsing, layout and routing. Core 1 runs the status screen, LEDs, screensaver and macros. With the PIO-USB fallback, its host task takes core 1, as in DeskHop.
+- Build for a 2 MB flash layout, so the image fits every Pico 2, RP2350-USB-A and RP2350-Zero variant.
+- Hub cores: core 0 runs the native USB host, input parsing, layout and routing. Core 1 runs the PIO-USB host task (as in DeskHop), the status screen, LEDs, screensaver and macros.
 - Both roles run a watchdog that reboots a hung board.
 
 ### Repo layout (target)
@@ -309,13 +324,13 @@ The current DeskHop stays connected throughout. The prototype plugs into spare p
    - Exit: the same file boots as hub on the Pico 2 and as output on an RP2350-Zero, and each shows its role on its LED.
 2. **One output over one link.** Output firmware with the fixed descriptor; the hub sends scripted reports over link 1 through an isolator.
    - Exit: a computer sees DeskHop-N, receives typed text and mouse moves, and wakes from sleep. A one-hour soak shows zero CRC errors. Link latency is measured.
-3. **Hub input.** Native USB host with the Bolt receiver and the wired keyboard through a small USB hub. Port DeskHop's input parsing. Build and test the PIO-USB fallback once.
+3. **Hub input.** Both host ports: Bolt receiver on the native port, wired keyboard on the PIO-USB port. Port DeskHop's input parsing. Swap the two devices once to confirm each works on either port.
    - Exit: the Lift and keyboard work fully on one computer through the hub, including media keys, scrolling and keyboard LEDs.
 4. **Three links.** Add link 2 (uart1) and link 3 (PIO UART), STATUS heartbeats, offline handling, hotkey switching and LED colours.
    - Exit: hotkeys switch between all three computers, and unplugging any one leaves the other two working.
 5. **Layout model.** `desk.h`, layout-check with host tests, pointer movement and crossing, thresholds, and the macOS multi-monitor handling.
    - Exit: the real desk layout works end to end with no dead zones and no accidental crossings, including on the iPhone.
-6. **Polish.** Screensaver on the hub, status screen, macros, enclosure, then a KiCad board once the wiring has settled.
+6. **Polish.** Screensaver on the hub, status screen, macros, move the hub to the RP2350-USB-A, enclosure, then a KiCad board once the wiring has settled.
    - Exit: it replaces the current DeskHop in daily use.
 
 ## Parts list
@@ -324,14 +339,15 @@ About $85-130 with spares, the debug probe and the status screen, or about $50-7
 
 | Part | Qty | Approx. each (USD) | Purpose |
 | --- | --- | --- | --- |
-| Raspberry Pi Pico 2 (Pico 2 H has headers fitted) | 2 (1 spare) | $5-7 | Hub |
+| Raspberry Pi Pico 2 (Pico 2 H has headers fitted) | 2 (1 spare) | $5-7 | Development hub |
+| [Waveshare RP2350-USB-A](https://www.waveshare.com/rp2350-usb-a.htm) | 1 | about $6 | Planned final hub; remove R13 before use |
 | [Waveshare RP2350-Zero](https://www.waveshare.com/rp2350-zero.htm) | 4 (1 spare) | about $5 | Outputs |
 | 2-channel isolator: ADuM1201, ISO7721 or CA-IS3721, as a breakout module or SOIC-8 on an adapter board | 4 | $2-8 | One per link |
 | Raspberry Pi Debug Probe | 1 | about $12 | Flashing and logs for every board without replugging |
-| Micro-USB OTG adapter (micro-B plug to USB-A socket) | 1 | $2-4 | Hub's native USB input port |
-| Small USB 2.0 hub | 1 | $5-10 | Bolt receiver plus wired keyboard on one port |
-| 5 V 2 A USB power supply and a USB-C breakout wired to VBUS and GND | 1 | $5-10 | Hub power |
-| USB-A socket breakout and two 27 ohm resistors | 1 | about $2 | PIO-USB fallback port |
+| Micro-USB OTG adapter (micro-B plug to USB-A socket) | 1 | $2-4 | Pico 2's native USB input port |
+| USB-C OTG adapter (USB-C plug to USB-A socket) | 1 | $2-4 | RP2350-USB-A's native USB input port |
+| 5 V 2 A USB power supply and a USB-C breakout wired to VBUS (Pico 2) or VSYS (RP2350-USB-A) and GND | 1 | $5-10 | Hub power |
+| USB-A socket breakout and two 27 ohm resistors | 1 | about $2 | Pico 2's PIO-USB input port on GP12/13 |
 | 0.96 in or 1.3 in I2C OLED (SSD1306 or SH1106) | 1 | $3-5 | Status screen, phase 6 |
 | USB-C cables to the computers (C to C for the iPhone) | 3 | $3-5 | Outputs to computers |
 | Perfboard, pin headers, 100 nF capacitors, hookup wire | 1 lot | about $10 | Assembly |
@@ -340,11 +356,12 @@ Isolator breakout pinouts vary between sellers. Match each one to the isolator w
 
 ## Risks and open questions
 
-The largest risk is the RP2350's native USB host with the Bolt receiver (keyboard, mouse and a vendor channel on one device) behind a USB hub. The PIO-USB fallback covers it.
+The largest risk is the RP2350's native USB host with the Bolt receiver (keyboard, mouse and a vendor channel on one device). The PIO-USB port, which DeskHop has proven with many devices, covers it.
 
 | Risk | Effect if it happens | Mitigation |
 | --- | --- | --- |
-| Native host mishandles the Bolt receiver or the USB hub | Missing buttons, dropped input or failed enumeration | PIO-USB fallback build, tested in phase 3 |
+| Native host mishandles the Bolt receiver | Missing buttons, dropped input or failed enumeration | Swap ports: Bolt receiver on PIO-USB, keyboard on native; tested in phase 3 |
+| Both devices misbehave on the native port | Only one input works | USB hub on the PIO-USB port for both devices |
 | TinyUSB cannot pick host or device at runtime | No single firmware file | Two build targets from one source; outputs still flashed once |
 | iPhone does not handle absolute pointer reports well | Cursor lands in the wrong place on C | Run the [iOS pointer test](testing/ios-pointer.md); fall back to relative mode with edge pinning, or hotkey-only switching for C |
 | macOS edge-nudge workaround is unreliable across B's three monitors | Pointer sticks between B's monitors | Same behaviour as today's DeskHop; revisit in phase 5 |
@@ -357,7 +374,7 @@ The largest risk is the RP2350's native USB host with the Bolt receiver (keyboar
 - [ ] Each monitor's resolution and scaling, and the phone's size on the desk plane.
 - [x] Where computer C sits: right of B's three monitors.
 - [x] Operating systems: A Linux, B macOS, C iOS (iPhone 17 Pro).
-- [x] Keyboard: wired, so the hub uses a small USB hub.
+- [x] Keyboard: wired, so the hub uses both input ports (no USB hub).
 - [x] Repo: `AsocPro/deskhop-n`, public, seeded with upstream DeskHop history.
 
 ## Sources
@@ -365,6 +382,7 @@ The largest risk is the RP2350's native USB host with the Bolt receiver (keyboar
 - [DeskHop (upstream repository)](https://github.com/hrvach/deskhop)
 - [Pico-PIO-USB](https://github.com/sekigon-gonnoc/Pico-PIO-USB)
 - [Waveshare RP2350-Zero](https://www.waveshare.com/rp2350-zero.htm) and [its wiki](https://www.waveshare.com/wiki/RP2350-Zero)
+- [Waveshare RP2350-USB-A](https://www.waveshare.com/rp2350-usb-a.htm), [its wiki](https://www.waveshare.com/wiki/RP2350-USB-A) and [schematic](https://files.waveshare.com/wiki/RP2350-USB-A/RP2350-USB-A.pdf)
 - [Raspberry Pi: RP2350 A4 stepping and erratum E9](https://www.raspberrypi.com/news/rp2350-a4/)
 - [Logitech Lift specifications (7.5 ms Bolt report rate)](https://www.webstaurantstore.com/documents/specsheets/logitech_lift_vertical_ergonomic_mouse_specs.pdf)
 - [Logi Bolt white paper](https://Logitech.Com/content/dam/logitech/en/business/pdf/logi-bolt-white-paper.pdf)
